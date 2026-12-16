@@ -21,6 +21,20 @@ jobs:
           name: TurboBrowser
           options:
             bundleIdPrefix: com.turbobrowser
+            generateInfoPlist:
+              path: Sources/Info.plist
+              properties:
+                CFBundleDisplayName: "TurboBrowser"
+                CFBundleShortVersionString: "1.0"
+                CFBundleVersion: "1"
+                UIFileSharingEnabled: true
+                LSSupportsOpeningDocumentsInPlace: true
+                NSAppTransportSecurity:
+                  NSAllowsArbitraryLoads: true
+                UIBackgroundModes:
+                  - fetch
+                  - processing
+                UILaunchScreen: {}
           settings:
             IPHONEOS_DEPLOYMENT_TARGET: "16.0"
           targets:
@@ -28,18 +42,12 @@ jobs:
               type: application
               platform: iOS
               sources:
-                - Sources
+                - path: Sources
+                  excludes:
+                    - Info.plist
               settings:
-                INFOPLIST_VALUES:
-                  CFBundleDisplayName: "TurboBrowser"
-                  UIFileSharingEnabled: true
-                  LSSupportsOpeningDocumentsInPlace: true
-                  NSAppTransportSecurity:
-                    NSAllowsArbitraryLoads: true
-                  UIBackgroundModes:
-                    - fetch
-                    - processing
-                  UILaunchScreen: {}
+                INFOPLIST_FILE: Sources/Info.plist
+                GENERATE_INFOPLIST_FILE: "NO"
           EOF
 
           cat << 'EOF' > Sources/TurboBrowserApp.swift
@@ -60,6 +68,7 @@ jobs:
           import WebKit
 
           // MARK: - Download Item Model
+          @MainActor
           class DownloadTaskItem: ObservableObject, Identifiable {
               let id = UUID()
               let url: URL
@@ -77,19 +86,27 @@ jobs:
               }
           }
 
+          // MARK: - Thread-Safe Byte Counter Actor
+          actor ByteCounter {
+              private var total: Int64 = 0
+              func add(_ bytes: Int64) -> Int64 {
+                  total += bytes
+                  return total
+              }
+          }
+
           // MARK: - Multi-Segment Parallel Downloader (IDM Style)
+          @MainActor
           class MultiSegmentDownloader: ObservableObject {
               static let shared = MultiSegmentDownloader()
               @Published var tasks: [DownloadTaskItem] = []
               
-              private let segmentCount = 8 // IDM-এর মতো ৮টি প্যারালাল কানেকশন
+              private let segmentCount = 8
               
               func startDownload(url: URL, suggestedName: String? = nil) {
                   let name = suggestedName ?? (url.lastPathComponent.isEmpty ? "downloaded_file.bin" : url.lastPathComponent)
                   let item = DownloadTaskItem(url: url, fileName: name)
-                  DispatchQueue.main.async {
-                      self.tasks.insert(item, at: 0)
-                  }
+                  self.tasks.insert(item, at: 0)
                   
                   Task {
                       await executeParallelDownload(item: item)
@@ -107,52 +124,46 @@ jobs:
                       let totalLength = httpResponse.expectedContentLength
                       let acceptRanges = (httpResponse.value(forHTTPHeaderField: "Accept-Ranges") ?? "").lowercased() == "bytes"
                       
-                      DispatchQueue.main.async {
-                          item.totalBytes = totalLength
-                      }
+                      item.totalBytes = totalLength
                       
                       let documentsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
                       let destinationURL = getUniqueFileURL(directory: documentsDir, fileName: item.fileName)
                       
                       if acceptRanges && totalLength > 1_048_576 {
-                          DispatchQueue.main.async { item.status = "Downloading (8 Connections)..." }
+                          item.status = "Downloading (8 Connections)..."
                           try await downloadInChunks(item: item, totalLength: totalLength, destinationURL: destinationURL)
                       } else {
-                          DispatchQueue.main.async { item.status = "Downloading (Single Stream)..." }
+                          item.status = "Downloading (Single Stream)..."
                           try await downloadSingleStream(item: item, destinationURL: destinationURL)
                       }
                       
-                      DispatchQueue.main.async {
-                          item.progress = 1.0
-                          item.isCompleted = true
-                          item.status = "Completed (Saved in Files)"
-                          item.speedText = "Done"
-                      }
+                      item.progress = 1.0
+                      item.isCompleted = true
+                      item.status = "Completed (Saved in Files)"
+                      item.speedText = "Done"
                   } catch {
-                      DispatchQueue.main.async {
-                          item.status = "Failed: \(error.localizedDescription)"
-                      }
+                      item.status = "Failed: \(error.localizedDescription)"
                   }
               }
               
               private func downloadInChunks(item: DownloadTaskItem, totalLength: Int64, destinationURL: URL) async throws {
                   let chunkSize = totalLength / Int64(segmentCount)
                   let tempDir = FileManager.default.temporaryDirectory
-                  var partURLs: [URL] = []
-                  
-                  let progressLock = NSLock()
-                  var totalDownloaded: Int64 = 0
+                  let counter = ByteCounter()
                   let startTime = Date()
+                  let taskUUID = item.id.uuidString
+                  let targetURL = item.url
+                  
+                  var partURLs: [Int: URL] = [:]
                   
                   try await withThrowingTaskGroup(of: (Int, URL).self) { group in
                       for i in 0..<segmentCount {
                           let startByte = Int64(i) * chunkSize
                           let endByte = (i == segmentCount - 1) ? (totalLength - 1) : (startByte + chunkSize - 1)
-                          let partURL = tempDir.appendingPathComponent("\(item.id.uuidString)_part\(i)")
-                          partURLs.append(partURL)
+                          let partURL = tempDir.appendingPathComponent("\(taskUUID)_part\(i)")
                           
                           group.addTask {
-                              var req = URLRequest(url: item.url)
+                              var req = URLRequest(url: targetURL)
                               req.setValue("bytes=\(startByte)-\(endByte)", forHTTPHeaderField: "Range")
                               
                               let (asyncBytes, _) = try await URLSession.shared.bytes(for: req)
@@ -165,49 +176,45 @@ jobs:
                               for try await byte in asyncBytes {
                                   buffer.append(byte)
                                   if buffer.count >= 65536 {
-                                      fileHandle.write(buffer)
+                                      try fileHandle.write(contentsOf: buffer)
                                       let count = Int64(buffer.count)
                                       buffer.removeAll(keepingCapacity: true)
                                       
-                                      progressLock.lock()
-                                      totalDownloaded += count
-                                      let currentTotal = totalDownloaded
-                                      progressLock.unlock()
-                                      
-                                      self.updateProgress(item: item, downloaded: currentTotal, total: totalLength, startTime: startTime)
+                                      let currentTotal = await counter.add(count)
+                                      await MainActor.run {
+                                          self.updateProgress(item: item, downloaded: currentTotal, total: totalLength, startTime: startTime)
+                                      }
                                   }
                               }
                               if !buffer.isEmpty {
-                                  fileHandle.write(buffer)
+                                  try fileHandle.write(contentsOf: buffer)
                                   let count = Int64(buffer.count)
-                                  progressLock.lock()
-                                  totalDownloaded += count
-                                  let currentTotal = totalDownloaded
-                                  progressLock.unlock()
-                                  self.updateProgress(item: item, downloaded: currentTotal, total: totalLength, startTime: startTime)
+                                  let currentTotal = await counter.add(count)
+                                  await MainActor.run {
+                                      self.updateProgress(item: item, downloaded: currentTotal, total: totalLength, startTime: startTime)
+                                  }
                               }
                               try fileHandle.close()
                               return (i, partURL)
                           }
                       }
                       
-                      var completedParts: [Int: URL] = [:]
                       for try await (index, url) in group {
-                          completedParts[index] = url
+                          partURLs[index] = url
                       }
-                      
-                      DispatchQueue.main.async { item.status = "Merging parts..." }
-                      FileManager.default.createFile(atPath: destinationURL.path, contents: nil)
-                      let finalHandle = try FileHandle(forWritingTo: destinationURL)
-                      
-                      for i in 0..<segmentCount {
-                          if let pURL = completedParts[i], let data = try? Data(contentsOf: pURL) {
-                              finalHandle.write(data)
-                              try? FileManager.default.removeItem(at: pURL)
-                          }
-                      }
-                      try finalHandle.close()
                   }
+                  
+                  item.status = "Merging parts..."
+                  FileManager.default.createFile(atPath: destinationURL.path, contents: nil)
+                  let finalHandle = try FileHandle(forWritingTo: destinationURL)
+                  
+                  for i in 0..<segmentCount {
+                      if let pURL = partURLs[i], let data = try? Data(contentsOf: pURL) {
+                          try finalHandle.write(contentsOf: data)
+                          try? FileManager.default.removeItem(at: pURL)
+                      }
+                  }
+                  try finalHandle.close()
               }
               
               private func downloadSingleStream(item: DownloadTaskItem, destinationURL: URL) async throws {
@@ -220,11 +227,9 @@ jobs:
                   let speed = elapsed > 0 ? Double(downloaded) / elapsed : 0
                   let formattedSpeed = ByteCountFormatter.string(fromByteCount: Int64(speed), countStyle: .file) + "/s"
                   
-                  DispatchQueue.main.async {
-                      item.downloadedBytes = downloaded
-                      item.progress = Double(downloaded) / Double(total)
-                      item.speedText = formattedSpeed
-                  }
+                  item.downloadedBytes = downloaded
+                  item.progress = total > 0 ? Double(downloaded) / Double(total) : 0
+                  item.speedText = formattedSpeed
               }
               
               private func getUniqueFileURL(directory: URL, fileName: String) -> URL {
@@ -275,20 +280,24 @@ jobs:
                   }
                   
                   func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-                      parent.isLoading = true
-                      if let url = webView.url?.absoluteString {
-                          parent.currentURL = url
-                          parent.urlString = url
+                      Task { @MainActor in
+                          parent.isLoading = true
+                          if let url = webView.url?.absoluteString {
+                              parent.currentURL = url
+                              parent.urlString = url
+                          }
                       }
                   }
                   
                   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-                      parent.isLoading = false
-                      parent.canGoBack = webView.canGoBack
-                      parent.canGoForward = webView.canGoForward
-                      if let url = webView.url?.absoluteString {
-                          parent.currentURL = url
-                          parent.urlString = url
+                      Task { @MainActor in
+                          parent.isLoading = false
+                          parent.canGoBack = webView.canGoBack
+                          parent.canGoForward = webView.canGoForward
+                          if let url = webView.url?.absoluteString {
+                              parent.currentURL = url
+                              parent.urlString = url
+                          }
                       }
                   }
                   
@@ -318,7 +327,9 @@ jobs:
                       
                       if isAttachment || isDownloadableFile {
                           let suggestedName = response.suggestedFilename
-                          MultiSegmentDownloader.shared.startDownload(url: url, suggestedName: suggestedName)
+                          Task { @MainActor in
+                              MultiSegmentDownloader.shared.startDownload(url: url, suggestedName: suggestedName)
+                          }
                           decisionHandler(.cancel)
                           return
                       }
