@@ -1,898 +1,588 @@
-name: Build Unsigned TurboBrowser IPA
+name: Build Offline iOS IPA with All Apps
 
 on:
   workflow_dispatch:
   push:
-    branches: [ main, master ]
+    tags: ['v*']
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.run_id }}
+  cancel-in-progress: false
 
 jobs:
-  build:
-    runs-on: macos-latest
+  build-offline-ipa:
+    runs-on: macos-26
+    timeout-minutes: 120
+
+    env:
+      CRAFTOS_REPO: https://github.com/Misakago/craft-os.git
+      IOS_DEPLOYMENT_TARGET: "16.0"
+      APP_NAME: "CraftOS"
+      APP_BUNDLE_ID: "com.misakago.craftos"
+      GITHUB_OWNER: storytold
+      NODE_VERSION: "22"
+      CAPACITOR_MAJOR: "8"
+      MIN_REQUIRED_APPS: "8"
 
     steps:
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Checkout this repo
+        uses: actions/checkout@v4
 
-      - name: Generate Project Files and Source Code
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Show toolchain versions
         run: |
-          mkdir -p Sources
-
-          cat << 'EOF' > Sources/Info.plist
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleDevelopmentRegion</key>
-            <string>$(DEVELOPMENT_LANGUAGE)</string>
-            <key>CFBundleDisplayName</key>
-            <string>TurboBrowser</string>
-            <key>CFBundleExecutable</key>
-            <string>$(EXECUTABLE_NAME)</string>
-            <key>CFBundleIdentifier</key>
-            <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
-            <key>CFBundleInfoDictionaryVersion</key>
-            <string>6.0</string>
-            <key>CFBundleName</key>
-            <string>$(PRODUCT_NAME)</string>
-            <key>CFBundlePackageType</key>
-            <string>APPL</string>
-            <key>CFBundleShortVersionString</key>
-            <string>1.2</string>
-            <key>CFBundleVersion</key>
-            <string>3</string>
-            <key>LSRequiresIPhoneOS</key>
-            <true/>
-            <key>UIFileSharingEnabled</key>
-            <true/>
-            <key>LSSupportsOpeningDocumentsInPlace</key>
-            <true/>
-            <key>NSAppTransportSecurity</key>
-            <dict>
-              <key>NSAllowsArbitraryLoads</key>
-              <true/>
-            </dict>
-            <key>UIBackgroundModes</key>
-            <array>
-              <string>fetch</string>
-              <string>processing</string>
-            </array>
-            <key>UILaunchScreen</key>
-            <dict/>
-            <key>UIRequiredDeviceCapabilities</key>
-            <array>
-              <string>arm64</string>
-            </array>
-            <key>UISupportedInterfaceOrientations</key>
-            <array>
-              <string>UIInterfaceOrientationPortrait</string>
-              <string>UIInterfaceOrientationLandscapeLeft</string>
-              <string>UIInterfaceOrientationLandscapeRight</string>
-            </array>
-          </dict>
-          </plist>
-          EOF
-
-          cat << 'EOF' > project.yml
-          name: TurboBrowser
-          options:
-            bundleIdPrefix: com.turbobrowser
-          settings:
-            IPHONEOS_DEPLOYMENT_TARGET: "16.0"
-          targets:
-            TurboBrowser:
-              type: application
-              platform: iOS
-              sources:
-                - path: Sources
-                  excludes:
-                    - Info.plist
-              settings:
-                INFOPLIST_FILE: Sources/Info.plist
-                GENERATE_INFOPLIST_FILE: "NO"
-          EOF
-
-          cat << 'EOF' > Sources/TurboBrowserApp.swift
-          import SwiftUI
-
-          @main
-          struct TurboBrowserApp: App {
-              var body: some Scene {
-                  WindowGroup {
-                      ContentView()
-                  }
-              }
-          }
-          EOF
-
-          cat << 'EOF' > Sources/ContentView.swift
-          import SwiftUI
-          import WebKit
-
-          // MARK: - Download Item Model
-          @MainActor
-          class DownloadTaskItem: ObservableObject, Identifiable {
-              let id = UUID()
-              let url: URL
-              let referer: String?
-              let userAgent: String?
-              @Published var fileName: String
-              @Published var progress: Double = 0.0
-              @Published var downloadedBytes: Int64 = 0
-              @Published var totalBytes: Int64 = 0
-              @Published var status: String = "Queued..."
-              @Published var isCompleted: Bool = false
-              @Published var speedText: String = "0 B/s"
-
-              init(url: URL, fileName: String, referer: String? = nil, userAgent: String? = nil) {
-                  self.url = url
-                  self.fileName = Self.sanitizeFileName(fileName)
-                  self.referer = referer
-                  self.userAgent = userAgent
-              }
-
-              static func sanitizeFileName(_ raw: String) -> String {
-                  let cleaned = raw.removingPercentEncoding ?? raw
-                  let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
-                  let invalidChars = CharacterSet(charactersIn: "/\\?%*|\"<>:")
-                  let safe = trimmed.components(separatedBy: invalidChars).joined(separator: "_")
-                  return safe.isEmpty ? "download_\(Int(Date().timeIntervalSince1970)).bin" : safe
-              }
-          }
-
-          // MARK: - Thread-Safe Byte Counter Actor
-          actor ByteCounter {
-              private var total: Int64 = 0
-              func add(_ bytes: Int64) -> Int64 {
-                  total += bytes
-                  return total
-              }
-          }
-
-          // MARK: - Smart Parallel + Fallback Downloader
-          @MainActor
-          class TurboDownloadManager: NSObject, ObservableObject, URLSessionDownloadDelegate {
-              static let shared = TurboDownloadManager()
-              @Published var tasks: [DownloadTaskItem] = []
-
-              private let segmentCount = 8
-              private var activeBackgroundItems: [Int: DownloadTaskItem] = [:]
-              private var startTimes: [Int: Date] = [:]
-
-              private lazy var fallbackSession: URLSession = {
-                  let config = URLSessionConfiguration.default
-                  config.httpCookieAcceptPolicy = .always
-                  config.httpShouldSetCookies = true
-                  config.httpCookieStorage = HTTPCookieStorage.shared
-                  config.timeoutIntervalForRequest = 60
-                  config.timeoutIntervalForResource = 3600
-                  return URLSession(configuration: config, delegate: self, delegateQueue: nil)
-              }()
-
-              private lazy var chunkSession: URLSession = {
-                  let config = URLSessionConfiguration.default
-                  config.httpCookieAcceptPolicy = .always
-                  config.httpShouldSetCookies = true
-                  config.httpCookieStorage = HTTPCookieStorage.shared
-                  config.httpMaximumConnectionsPerHost = 12
-                  config.timeoutIntervalForRequest = 60
-                  config.timeoutIntervalForResource = 3600
-                  return URLSession(configuration: config, delegate: nil, delegateQueue: nil)
-              }()
-
-              func startDownload(url: URL, suggestedName: String? = nil, referer: String? = nil, userAgent: String? = nil) {
-                  if tasks.contains(where: { $0.url == url && !$0.isCompleted && !$0.status.starts(with: "Failed") }) {
-                      return
-                  }
-
-                  let fallbackName: String = {
-                      if let s = suggestedName, !s.isEmpty { return s }
-                      let last = url.lastPathComponent
-                      return last.isEmpty ? "downloaded_file.bin" : last
-                  }()
-
-                  let item = DownloadTaskItem(url: url, fileName: fallbackName, referer: referer, userAgent: userAgent)
-                  self.tasks.insert(item, at: 0)
-
-                  Task {
-                      await runSmartDownload(item: item)
-                  }
-              }
-
-              private func applyHeaders(to request: inout URLRequest, item: DownloadTaskItem) {
-                  request.httpShouldHandleCookies = true
-                  if let ua = item.userAgent, !ua.isEmpty {
-                      request.setValue(ua, forHTTPHeaderField: "User-Agent")
-                  }
-                  if let ref = item.referer, !ref.isEmpty {
-                      request.setValue(ref, forHTTPHeaderField: "Referer")
-                  }
-              }
-
-              private func runSmartDownload(item: DownloadTaskItem) async {
-                  item.status = "Checking server..."
-
-                  var headReq = URLRequest(url: item.url)
-                  headReq.httpMethod = "HEAD"
-                  headReq.timeoutInterval = 15
-                  applyHeaders(to: &headReq, item: item)
-
-                  var totalLength: Int64 = -1
-                  var supportsRanges = false
-
-                  if let (_, response) = try? await chunkSession.data(for: headReq),
-                     let httpResp = response as? HTTPURLResponse {
-                      if let suggested = httpResp.suggestedFilename, !suggested.isEmpty {
-                          item.fileName = DownloadTaskItem.sanitizeFileName(suggested)
-                      }
-                      totalLength = httpResp.expectedContentLength
-                      let acceptRanges = (httpResp.value(forHTTPHeaderField: "Accept-Ranges") ?? "").lowercased()
-                      supportsRanges = acceptRanges.contains("bytes")
-                  }
-
-                  if supportsRanges && totalLength > 1_048_576 {
-                      item.totalBytes = totalLength
-                      item.status = "Downloading (8 Parallel Streams)..."
-                      do {
-                          let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                          let destURL = uniqueFileURL(in: docsDir, preferredName: item.fileName)
-                          try await downloadInSegments(item: item, totalBytes: totalLength, destinationURL: destURL)
-                          item.progress = 1.0
-                          item.isCompleted = true
-                          item.status = "Completed -> Files/TurboBrowser"
-                          item.speedText = "Done"
-                          return
-                      } catch {
-                          item.status = "Retrying standard download..."
-                      }
-                  }
-
-                  item.status = "Downloading..."
-                  var getReq = URLRequest(url: item.url)
-                  applyHeaders(to: &getReq, item: item)
-
-                  let task = fallbackSession.downloadTask(with: getReq)
-                  activeBackgroundItems[task.taskIdentifier] = item
-                  startTimes[task.taskIdentifier] = Date()
-                  task.resume()
-              }
-
-              private func downloadInSegments(item: DownloadTaskItem, totalBytes: Int64, destinationURL: URL) async throws {
-                  let chunkSize = totalBytes / Int64(segmentCount)
-                  let tempDir = FileManager.default.temporaryDirectory
-                  let counter = ByteCounter()
-                  let startTime = Date()
-                  let taskID = item.id.uuidString
-                  let targetURL = item.url
-                  let referer = item.referer
-                  let userAgent = item.userAgent
-                  let session = self.chunkSession
-
-                  var partFiles: [Int: URL] = [:]
-
-                  try await withThrowingTaskGroup(of: (Int, URL).self) { group in
-                      for i in 0..<segmentCount {
-                          let startByte = Int64(i) * chunkSize
-                          let endByte = (i == segmentCount - 1) ? (totalBytes - 1) : (startByte + chunkSize - 1)
-                          let partURL = tempDir.appendingPathComponent("\(taskID)_seg\(i).part")
-
-                          group.addTask {
-                              var req = URLRequest(url: targetURL)
-                              req.httpShouldHandleCookies = true
-                              if let ua = userAgent, !ua.isEmpty {
-                                  req.setValue(ua, forHTTPHeaderField: "User-Agent")
-                              }
-                              if let ref = referer, !ref.isEmpty {
-                                  req.setValue(ref, forHTTPHeaderField: "Referer")
-                              }
-                              req.setValue("bytes=\(startByte)-\(endByte)", forHTTPHeaderField: "Range")
-
-                              let (bytesStream, response) = try await session.bytes(for: req)
-                              if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                                  throw URLError(.badServerResponse)
-                              }
-
-                              FileManager.default.createFile(atPath: partURL.path, contents: nil)
-                              let handle = try FileHandle(forWritingTo: partURL)
-                              defer { try? handle.close() }
-
-                              var buffer = Data()
-                              buffer.reserveCapacity(131072)
-
-                              for try await byte in bytesStream {
-                                  buffer.append(byte)
-                                  if buffer.count >= 131072 {
-                                      try handle.write(contentsOf: buffer)
-                                      let written = Int64(buffer.count)
-                                      buffer.removeAll(keepingCapacity: true)
-
-                                      let cumulative = await counter.add(written)
-                                      await MainActor.run {
-                                          self.updateSpeedAndProgress(item: item, downloaded: cumulative, total: totalBytes, start: startTime)
-                                      }
-                                  }
-                              }
-
-                              if !buffer.isEmpty {
-                                  try handle.write(contentsOf: buffer)
-                                  let written = Int64(buffer.count)
-                                  let cumulative = await counter.add(written)
-                                  await MainActor.run {
-                                      self.updateSpeedAndProgress(item: item, downloaded: cumulative, total: totalBytes, start: startTime)
-                                  }
-                              }
-
-                              return (i, partURL)
-                          }
-                      }
-
-                      for try await (idx, pURL) in group {
-                          partFiles[idx] = pURL
-                      }
-                  }
-
-                  item.status = "Merging segments..."
-                  FileManager.default.createFile(atPath: destinationURL.path, contents: nil)
-                  let outHandle = try FileHandle(forWritingTo: destinationURL)
-                  defer { try? outHandle.close() }
-
-                  for i in 0..<segmentCount {
-                      if let pURL = partFiles[i] {
-                          let inHandle = try FileHandle(forReadingFrom: pURL)
-                          while let data = try inHandle.read(upToCount: 1_048_576), !data.isEmpty {
-                              try outHandle.write(contentsOf: data)
-                          }
-                          try? inHandle.close()
-                          try? FileManager.default.removeItem(at: pURL)
-                      }
-                  }
-              }
-
-              private func updateSpeedAndProgress(item: DownloadTaskItem, downloaded: Int64, total: Int64, start: Date) {
-                  let elapsed = max(Date().timeIntervalSince(start), 0.05)
-                  let bytesPerSec = Double(downloaded) / elapsed
-                  item.downloadedBytes = downloaded
-                  if total > 0 {
-                      item.progress = min(1.0, Double(downloaded) / Double(total))
-                  }
-                  item.speedText = ByteCountFormatter.string(fromByteCount: Int64(bytesPerSec), countStyle: .file) + "/s"
-              }
-
-              // MARK: - URLSessionDownloadDelegate
-              nonisolated func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-                  let taskID = downloadTask.taskIdentifier
-                  Task { @MainActor in
-                      guard let item = activeBackgroundItems[taskID] else { return }
-                      let start = startTimes[taskID] ?? Date()
-                      if totalBytesExpectedToWrite > 0 {
-                          item.totalBytes = totalBytesExpectedToWrite
-                      }
-                      updateSpeedAndProgress(item: item, downloaded: totalBytesWritten, total: totalBytesExpectedToWrite, start: start)
-                  }
-              }
-
-              nonisolated func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-                  let taskID = downloadTask.taskIdentifier
-                  let suggested = downloadTask.response?.suggestedFilename
-                  let expectedLen = downloadTask.response?.expectedContentLength ?? -1
-
-                  let tempCopy = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".tmp")
-                  try? FileManager.default.copyItem(at: location, to: tempCopy)
-
-                  Task { @MainActor in
-                      guard let item = activeBackgroundItems[taskID] else {
-                          try? FileManager.default.removeItem(at: tempCopy)
-                          return
-                      }
-                      if let s = suggested, !s.isEmpty {
-                          item.fileName = DownloadTaskItem.sanitizeFileName(s)
-                      }
-                      let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                      let destURL = uniqueFileURL(in: docsDir, preferredName: item.fileName)
-                      do {
-                          if FileManager.default.fileExists(atPath: destURL.path) {
-                              try FileManager.default.removeItem(at: destURL)
-                          }
-                          try FileManager.default.moveItem(at: tempCopy, to: destURL)
-                          let size = expectedLen > 0 ? expectedLen : item.downloadedBytes
-                          if size > 0 { item.totalBytes = size }
-                          item.progress = 1.0
-                          item.isCompleted = true
-                          item.status = "Completed -> Files/TurboBrowser"
-                          item.speedText = "Done"
-                      } catch {
-                          item.status = "Save Failed: \(error.localizedDescription)"
-                      }
-                      activeBackgroundItems.removeValue(forKey: taskID)
-                      startTimes.removeValue(forKey: taskID)
-                  }
-              }
-
-              nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-                  guard let err = error else { return }
-                  let nsErr = err as NSError
-                  if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled { return }
-                  let taskID = task.taskIdentifier
-                  Task { @MainActor in
-                      if let item = activeBackgroundItems[taskID], !item.isCompleted {
-                          item.status = "Failed: \(err.localizedDescription)"
-                      }
-                      activeBackgroundItems.removeValue(forKey: taskID)
-                      startTimes.removeValue(forKey: taskID)
-                  }
-              }
-
-              private func uniqueFileURL(in directory: URL, preferredName: String) -> URL {
-                  let safeName = DownloadTaskItem.sanitizeFileName(preferredName)
-                  var candidate = directory.appendingPathComponent(safeName)
-                  let base = candidate.deletingPathExtension().lastPathComponent
-                  let ext = candidate.pathExtension
-                  var idx = 1
-                  while FileManager.default.fileExists(atPath: candidate.path) {
-                      let nextName = ext.isEmpty ? "\(base)_\(idx)" : "\(base)_\(idx).\(ext)"
-                      candidate = directory.appendingPathComponent(nextName)
-                      idx += 1
-                  }
-                  return candidate
-              }
-          }
-
-          // MARK: - Safari-Style WebKit Browser View
-          struct SafariLikeWebView: UIViewRepresentable {
-              @Binding var urlText: String
-              @Binding var pageTitle: String
-              @Binding var isLoading: Bool
-              @Binding var loadProgress: Double
-              @Binding var canGoBack: Bool
-              @Binding var canGoForward: Bool
-              let webView: WKWebView
-
-              func makeUIView(context: Context) -> WKWebView {
-                  webView.navigationDelegate = context.coordinator
-                  webView.uiDelegate = context.coordinator
-                  webView.allowsBackForwardNavigationGestures = true
-                  webView.scrollView.contentInsetAdjustmentBehavior = .automatic
-                  webView.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1"
-                  context.coordinator.startObserving(webView: webView)
-                  if let url = URL(string: urlText) {
-                      webView.load(URLRequest(url: url))
-                  }
-                  return webView
-              }
-
-              func updateUIView(_ uiView: WKWebView, context: Context) {}
-
-              func makeCoordinator() -> Coordinator {
-                  Coordinator(self)
-              }
-
-              class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
-                  var parent: SafariLikeWebView
-                  private var estProgressObs: NSKeyValueObservation?
-                  private var loadingObs: NSKeyValueObservation?
-                  private var urlObs: NSKeyValueObservation?
-                  private var titleObs: NSKeyValueObservation?
-                  private var pendingDownloadMeta: [ObjectIdentifier: (referer: String?, ua: String?)] = [:]
-
-                  init(_ parent: SafariLikeWebView) {
-                      self.parent = parent
-                  }
-
-                  func startObserving(webView: WKWebView) {
-                      estProgressObs = webView.observe(\.estimatedProgress, options: [.new]) { [weak self] wv, _ in
-                          let p = wv.estimatedProgress
-                          Task { @MainActor in
-                              self?.parent.loadProgress = p
-                          }
-                      }
-                      loadingObs = webView.observe(\.isLoading, options: [.new]) { [weak self] wv, _ in
-                          let loading = wv.isLoading
-                          let back = wv.canGoBack
-                          let fwd = wv.canGoForward
-                          Task { @MainActor in
-                              self?.parent.isLoading = loading
-                              self?.parent.canGoBack = back
-                              self?.parent.canGoForward = fwd
-                          }
-                      }
-                      urlObs = webView.observe(\.url, options: [.new]) { [weak self] wv, _ in
-                          if let u = wv.url?.absoluteString, !u.isEmpty {
-                              Task { @MainActor in
-                                  self?.parent.urlText = u
-                              }
-                          }
-                      }
-                      titleObs = webView.observe(\.title, options: [.new]) { [weak self] wv, _ in
-                          if let t = wv.title, !t.isEmpty {
-                              Task { @MainActor in
-                                  self?.parent.pageTitle = t
-                              }
-                          }
-                      }
-                  }
-
-                  private func isDirectFileURL(_ url: URL) -> Bool {
-                      let ext = url.pathExtension.lowercased()
-                      let fileExts: Set<String> = [
-                          "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso", "img", "dmg", "pkg",
-                          "ipa", "apk", "xapk", "apks", "aab", "exe", "msi", "deb", "rpm",
-                          "mp4", "mkv", "avi", "mov", "webm", "flv", "wmv", "m4v", "ts",
-                          "mp3", "m4a", "flac", "wav", "ogg", "aac", "opus",
-                          "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "txt", "bin"
-                      ]
-                      return fileExts.contains(ext)
-                  }
-
-                  func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-                      if let reqURL = navigationAction.request.url {
-                          if isDirectFileURL(reqURL) {
-                              let ref = webView.url?.absoluteString
-                              let ua = webView.customUserAgent
-                              Task { @MainActor in
-                                  TurboDownloadManager.shared.startDownload(url: reqURL, referer: ref, userAgent: ua)
-                              }
-                              return nil
-                          }
-                          webView.load(navigationAction.request)
-                      }
-                      return nil
-                  }
-
-                  func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-                      guard let url = navigationAction.request.url else {
-                          decisionHandler(.allow)
-                          return
-                      }
-
-                      if url.scheme == "http" || url.scheme == "https" {
-                          if isDirectFileURL(url) {
-                              let ref = webView.url?.absoluteString
-                              let ua = webView.customUserAgent
-                              Task { @MainActor in
-                                  TurboDownloadManager.shared.startDownload(url: url, referer: ref, userAgent: ua)
-                              }
-                              decisionHandler(.cancel)
-                              return
-                          }
-                      }
-
-                      decisionHandler(.allow)
-                  }
-
-                  func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-                      guard let url = navigationResponse.response.url else {
-                          decisionHandler(.allow)
-                          return
-                      }
-
-                      let mime = (navigationResponse.response.mimeType ?? "").lowercased()
-                      let suggested = navigationResponse.response.suggestedFilename
-                      var isAttachment = false
-                      if let http = navigationResponse.response as? HTTPURLResponse {
-                          let disp = (http.value(forHTTPHeaderField: "Content-Disposition") ?? "").lowercased()
-                          isAttachment = disp.contains("attachment")
-                      }
-
-                      let nonBrowserMimes = [
-                          "application/octet-stream", "application/zip", "application/x-rar-compressed",
-                          "application/x-7z-compressed", "application/x-tar", "application/gzip",
-                          "application/x-iso9660-image", "application/pdf",
-                          "application/vnd.android.package-archive", "application/x-msdownload",
-                          "video/", "audio/"
-                      ]
-                      let matchesBinaryMime = nonBrowserMimes.contains(where: { mime.hasPrefix($0) || mime.contains($0) })
-
-                      if isAttachment || matchesBinaryMime || isDirectFileURL(url) || !navigationResponse.canShowMIMEType {
-                          let ref = webView.url?.absoluteString
-                          let ua = webView.customUserAgent
-                          Task { @MainActor in
-                              TurboDownloadManager.shared.startDownload(url: url, suggestedName: suggested, referer: ref, userAgent: ua)
-                          }
-                          decisionHandler(.cancel)
-                          return
-                      }
-
-                      decisionHandler(.allow)
-                  }
-
-                  func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
-                      download.delegate = self
-                      pendingDownloadMeta[ObjectIdentifier(download)] = (webView.url?.absoluteString, webView.customUserAgent)
-                  }
-
-                  func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
-                      download.delegate = self
-                      pendingDownloadMeta[ObjectIdentifier(download)] = (webView.url?.absoluteString, webView.customUserAgent)
-                  }
-
-                  func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
-                      let meta = pendingDownloadMeta.removeValue(forKey: ObjectIdentifier(download))
-                      if let url = response.url {
-                          Task { @MainActor in
-                              TurboDownloadManager.shared.startDownload(
-                                  url: url,
-                                  suggestedName: suggestedFilename,
-                                  referer: meta?.referer,
-                                  userAgent: meta?.ua
-                              )
-                          }
-                      }
-                      completionHandler(nil)
-                  }
-              }
-          }
-
-          // MARK: - Safari-Style Main UI
-          struct ContentView: View {
-              @State private var urlInput: String = "https://www.google.com"
-              @State private var pageTitle: String = "Google"
-              @State private var isLoading: Bool = false
-              @State private var loadProgress: Double = 0.0
-              @State private var canGoBack: Bool = false
-              @State private var canGoForward: Bool = false
-              @State private var showDownloads: Bool = false
-              @StateObject private var downloader = TurboDownloadManager.shared
-
-              private let webView: WKWebView = {
-                  let config = WKWebViewConfiguration()
-                  config.defaultWebpagePreferences.allowsContentJavaScript = true
-                  config.defaultWebpagePreferences.preferredContentMode = .mobile
-                  config.allowsInlineMediaPlayback = true
-                  config.websiteDataStore = .default()
-                  return WKWebView(frame: .zero, configuration: config)
-              }()
-
-              var body: some View {
-                  VStack(spacing: 0) {
-                      // Safari-style Compact Top Title & URL Bar
-                      VStack(spacing: 4) {
-                          if !pageTitle.isEmpty {
-                              Text(pageTitle)
-                                  .font(.caption2)
-                                  .foregroundColor(.secondary)
-                                  .lineLimit(1)
-                          }
-
-                          HStack(spacing: 8) {
-                              Image(systemName: "magnifyingglass")
-                                  .font(.caption)
-                                  .foregroundColor(.secondary)
-
-                              TextField("Search or enter website URL", text: $urlInput, onCommit: navigate)
-                                  .font(.subheadline)
-                                  .autocapitalization(.none)
-                                  .disableAutocorrection(true)
-                                  .keyboardType(.URL)
-                                  .submitLabel(.go)
-
-                              if !urlInput.isEmpty {
-                                  Button(action: { urlInput = "" }) {
-                                      Image(systemName: "xmark.circle.fill")
-                                          .foregroundColor(.secondary)
-                                          .font(.caption)
-                                  }
-                              }
-
-                              Button(action: {
-                                  if isLoading {
-                                      webView.stopLoading()
-                                  } else {
-                                      webView.reload()
-                                  }
-                              }) {
-                                  Image(systemName: isLoading ? "xmark" : "arrow.clockwise")
-                                      .font(.subheadline)
-                              }
-                          }
-                          .padding(.horizontal, 12)
-                          .padding(.vertical, 8)
-                          .background(Color(.systemGray5))
-                          .cornerRadius(12)
-                      }
-                      .padding(.horizontal, 12)
-                      .padding(.top, 6)
-                      .padding(.bottom, 6)
-                      .background(.ultraThinMaterial)
-
-                      if isLoading {
-                          ProgressView(value: loadProgress)
-                              .progressViewStyle(LinearProgressViewStyle())
-                      }
-
-                      // Main Page Content
-                      SafariLikeWebView(
-                          urlText: $urlInput,
-                          pageTitle: $pageTitle,
-                          isLoading: $isLoading,
-                          loadProgress: $loadProgress,
-                          canGoBack: $canGoBack,
-                          canGoForward: $canGoForward,
-                          webView: webView
-                      )
-
-                      // Safari-style Bottom Navigation Bar
-                      HStack {
-                          Button(action: { webView.goBack() }) {
-                              Image(systemName: "chevron.left")
-                                  .font(.title3)
-                                  .foregroundColor(canGoBack ? .blue : .gray.opacity(0.45))
-                          }
-                          .disabled(!canGoBack)
-
-                          Spacer()
-
-                          Button(action: { webView.goForward() }) {
-                              Image(systemName: "chevron.right")
-                                  .font(.title3)
-                                  .foregroundColor(canGoForward ? .blue : .gray.opacity(0.45))
-                          }
-                          .disabled(!canGoForward)
-
-                          Spacer()
-
-                          // Share current URL
-                          Button(action: shareCurrentURL) {
-                              Image(systemName: "square.and.arrow.up")
-                                  .font(.title3)
-                                  .foregroundColor(.blue)
-                          }
-
-                          Spacer()
-
-                          // Scroll to top (Safari tap-top feel)
-                          Button(action: scrollToTop) {
-                              Image(systemName: "arrow.up.to.line")
-                                  .font(.title3)
-                                  .foregroundColor(.blue)
-                          }
-
-                          Spacer()
-
-                          // Downloads Manager
-                          Button(action: { showDownloads = true }) {
-                              ZStack(alignment: .topTrailing) {
-                                  Image(systemName: "arrow.down.circle")
-                                      .font(.title3)
-                                      .foregroundColor(.blue)
-                                  if !downloader.tasks.isEmpty {
-                                      Text("\(downloader.tasks.count)")
-                                          .font(.caption2)
-                                          .bold()
-                                          .foregroundColor(.white)
-                                          .padding(3)
-                                          .background(Color.red)
-                                          .clipShape(Circle())
-                                          .offset(x: 6, y: -6)
-                                  }
-                              }
-                          }
-                      }
-                      .padding(.horizontal, 24)
-                      .padding(.vertical, 10)
-                      .background(.ultraThinMaterial)
-                  }
-                  .sheet(isPresented: $showDownloads) {
-                      DownloadsSheetView(downloader: downloader)
-                  }
-              }
-
-              private func navigate() {
-                  var raw = urlInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                  guard !raw.isEmpty else { return }
-                  if !raw.lowercased().hasPrefix("http://") && !raw.lowercased().hasPrefix("https://") {
-                      if raw.contains(".") && !raw.contains(" ") {
-                          raw = "https://" + raw
-                      } else {
-                          let enc = raw.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? raw
-                          raw = "https://www.google.com/search?q=\(enc)"
-                      }
-                  }
-                  if let url = URL(string: raw) {
-                      urlInput = raw
-                      webView.load(URLRequest(url: url))
-                  }
-              }
-
-              private func scrollToTop() {
-                  webView.scrollView.setContentOffset(.zero, animated: true)
-              }
-
-              private func shareCurrentURL() {
-                  guard let url = webView.url ?? URL(string: urlInput),
-                        let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
-                        let rootVC = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController else {
-                      return
-                  }
-                  let av = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-                  rootVC.present(av, animated: true)
-              }
-          }
-
-          // MARK: - Downloads Manager Sheet
-          struct DownloadsSheetView: View {
-              @ObservedObject var downloader: TurboDownloadManager
-              @State private var manualURL: String = ""
-              @Environment(\.dismiss) private var dismiss
-
-              var body: some View {
-                  NavigationView {
-                      VStack(spacing: 12) {
-                          HStack {
-                              TextField("Paste file link to download...", text: $manualURL)
-                                  .textFieldStyle(RoundedBorderTextFieldStyle())
-                                  .autocapitalization(.none)
-                                  .disableAutocorrection(true)
-                                  .keyboardType(.URL)
-
-                              Button("Start") {
-                                  let trimmed = manualURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                                  if let url = URL(string: trimmed), !trimmed.isEmpty {
-                                      downloader.startDownload(url: url)
-                                      manualURL = ""
-                                  }
-                              }
-                              .buttonStyle(.borderedProminent)
-                          }
-                          .padding(.horizontal)
-                          .padding(.top, 8)
-
-                          List(downloader.tasks) { task in
-                              VStack(alignment: .leading, spacing: 6) {
-                                  Text(task.fileName)
-                                      .font(.headline)
-                                      .lineLimit(2)
-
-                                  ProgressView(value: task.progress)
-                                      .tint(task.isCompleted ? .green : .blue)
-
-                                  HStack {
-                                      Text(task.status)
-                                          .font(.caption)
-                                          .foregroundColor(.secondary)
-                                      Spacer()
-                                      Text(task.speedText)
-                                          .font(.caption)
-                                          .bold()
-                                          .foregroundColor(.blue)
-                                  }
-                              }
-                              .padding(.vertical, 4)
-                          }
-                      }
-                      .navigationTitle("Downloads")
-                      .navigationBarTitleDisplayMode(.inline)
-                      .toolbar {
-                          ToolbarItem(placement: .confirmationAction) {
-                              Button("Done") { dismiss() }
-                          }
-                      }
-                  }
-              }
-          }
-          EOF
-
-      - name: Generate Xcode Project
-        run: xcodegen generate
-
-      - name: Build Unsigned iOS App
+          echo "Node   : $(node --version)"
+          echo "npm    : $(npm --version)"
+          xcodebuild -version || true
+
+      - name: Clone craft-os source
         run: |
-          xcodebuild \
-            -project TurboBrowser.xcodeproj \
-            -scheme TurboBrowser \
+          set -e
+          git clone --depth 1 "$CRAFTOS_REPO" craft-os
+          cd craft-os
+          git rev-parse HEAD
+
+      - name: Install dependencies
+        working-directory: craft-os
+        run: |
+          set -e
+          npm install
+
+      - name: Build web app
+        working-directory: craft-os
+        run: |
+          set -e
+          npm run build
+
+      - name: Verify web build output
+        working-directory: craft-os
+        run: |
+          set -e
+          if [ ! -d packages/web/dist ]; then
+            echo "❌ packages/web/dist not found!"
+            exit 1
+          fi
+          echo "✅ Web build found"
+          ls -la packages/web/dist/
+
+      # ============================================================
+      # DOWNLOAD & EXTRACT ALL 16 APPS — SKIP ONES WITH NO WEB BUILD
+      # ============================================================
+      - name: Download and extract offline apps
+        working-directory: craft-os/packages/web/dist
+        run: |
+          set -e
+          mkdir -p apps
+          cd apps
+          : > /tmp/ok.txt
+          : > /tmp/skipped.txt
+
+          APPS="photocraft lightcraft filmcraft effectcraft anicraft vectorcraft designcraft figcraft gridcraft wordcraft deckcraft pdfcraft cadcraft texturecraft materialcraft soundcraft"
+
+          for app in $APPS; do
+            echo "=========================================="
+            echo "Processing $app ..."
+            echo "=========================================="
+
+            sums_file="${app}-sums.txt"
+            if ! curl -fsSL \
+              "https://github.com/${GITHUB_OWNER}/${app}/releases/latest/download/SHA256SUMS.txt" \
+              -o "$sums_file"; then
+              echo "⚠️  $app: no release — SKIPPING"
+              echo "$app" >> /tmp/skipped.txt
+              continue
+            fi
+
+            line=$(grep -iE "${app}-web-[0-9]+\.[0-9]+\.[0-9]+\.zip" "$sums_file" | head -1 || true)
+            if [ -z "$line" ]; then
+              line=$(grep -iE "${app}.*web.*\.zip" "$sums_file" | head -1 || true)
+            fi
+
+            if [ -z "$line" ]; then
+              echo "⚠️  $app: NO web build — SKIPPING"
+              echo "$app" >> /tmp/skipped.txt
+              continue
+            fi
+
+            filename=$(echo "$line" | awk '{print $2}')
+            version=$(echo "$filename" | sed -E "s/.*-web-([0-9]+\.[0-9]+\.[0-9]+)\.zip/\1/")
+            expected_hash=$(echo "$line" | awk '{print $1}')
+            echo "   file=$filename version=$version"
+
+            if ! curl -fsSL \
+              "https://github.com/${GITHUB_OWNER}/${app}/releases/latest/download/${filename}" \
+              -o "$filename"; then
+              echo "⚠️  $app: download failed — SKIPPING"
+              echo "$app" >> /tmp/skipped.txt
+              continue
+            fi
+
+            actual_hash=$(shasum -a 256 "$filename" | awk '{print $1}')
+            if [ "$actual_hash" != "$expected_hash" ]; then
+              echo "❌ $app: SHA256 mismatch"
+              exit 1
+            fi
+
+            if ! unzip -tq "$filename" >/dev/null 2>&1; then
+              echo "❌ $app: bad zip"
+              exit 1
+            fi
+
+            mkdir -p "${app}/${version}/web"
+            unzip -qo "$filename" -d "${app}/${version}/web"
+
+            cat > "${app}/current.json" <<EOF
+          {
+            "app": "${app}",
+            "version": "${version}",
+            "tag": "v${version}",
+            "web": "${filename}",
+            "installedAt": $(date +%s)
+          }
+          EOF
+
+            echo "   ✅ $app v${version}"
+            echo "$app" >> /tmp/ok.txt
+          done
+
+          echo "✅ Succeeded: $(wc -l < /tmp/ok.txt | tr -d ' ') apps"
+          echo "⚠️  Skipped: $(wc -l < /tmp/skipped.txt | tr -d ' ') apps"
+          cat /tmp/skipped.txt | sed 's/^/   - /'
+
+          ok_count=$(wc -l < /tmp/ok.txt | tr -d ' ')
+          if [ "$ok_count" -lt "${MIN_REQUIRED_APPS}" ]; then
+            echo "❌ Only $ok_count apps, need ${MIN_REQUIRED_APPS}"
+            exit 1
+          fi
+
+      # ============================================================
+      # GENERATE MANIFEST WITH REAL VERSIONS
+      # ============================================================
+      - name: Generate offline apps manifest
+        working-directory: craft-os/packages/web/dist/apps
+        run: |
+          set -e
+          node - <<'EOF'
+          const fs = require('fs');
+          const path = require('path');
+          const appsDir = process.cwd();
+          const appIds = [
+            'photocraft','lightcraft','filmcraft','effectcraft',
+            'anicraft','vectorcraft','designcraft','figcraft',
+            'gridcraft','wordcraft','deckcraft','pdfcraft',
+            'cadcraft','texturecraft','materialcraft','soundcraft'
+          ];
+          const manifest = {
+            version: '1.0.0',
+            generatedAt: new Date().toISOString(),
+            apps: [],
+            skipped: []
+          };
+          for (const id of appIds) {
+            const appDir = path.join(appsDir, id);
+            if (!fs.existsSync(appDir)) {
+              manifest.skipped.push(id);
+              continue;
+            }
+            const entries = fs.readdirSync(appDir, { withFileTypes: true })
+              .filter(e => e.isDirectory() && /^\d+\.\d+\.\d+/.test(e.name));
+            if (entries.length === 0) {
+              manifest.skipped.push(id);
+              continue;
+            }
+            const version = entries[0].name;
+            manifest.apps.push({
+              id,
+              version,
+              webPath: `/apps/${id}/${version}/web/index.html`
+            });
+            console.log(`✅ ${id} @ ${version}`);
+          }
+          fs.writeFileSync(
+            path.join(appsDir, 'manifest.json'),
+            JSON.stringify(manifest, null, 2)
+          );
+          console.log(`📦 ${manifest.apps.length} available, ${manifest.skipped.length} skipped`);
+          EOF
+
+      # ============================================================
+      # FIX SAMPLE REFS + INJECT RUNTIME PATCH
+      # This is the critical fix — makes the launcher load real apps
+      # instead of assets/sample.html
+      # ============================================================
+      - name: Fix sample app references and inject offline patch
+        working-directory: craft-os/packages/web/dist
+        run: |
+          set -e
+
+          echo "════════════════════════════════════════"
+          echo "DIAGNOSTIC — find sample files"
+          echo "════════════════════════════════════════"
+
+          echo "▸ Non-app HTML files in dist:"
+          find . -maxdepth 3 -name "*.html" -not -path "./apps/*" -type f 2>/dev/null | sort || true
+
+          echo ""
+          echo "▸ Sample/demo/placeholder files:"
+          find . -type f \( -iname "*sample*" -o -iname "*demo*" -o -iname "*placeholder*" -o -iname "*welcome*" \) -not -path "./apps/*" 2>/dev/null | sort || true
+
+          echo ""
+          echo "▸ assets/ folder:"
+          ls -la assets/ 2>/dev/null | head -40 || echo "  (none)"
+
+          echo ""
+          echo "▸ References in built JS:"
+          grep -rohE "['\"][^'\"]*(sample|demo|placeholder)[^'\"]*\.(html|js)['\"]" . --include="*.js" 2>/dev/null | sort -u | head -10 || echo "  (none)"
+          grep -roh "1\.0\.0-offline" . --include="*.js" 2>/dev/null | head -3 || echo "  (no 1.0.0-offline)"
+
+          echo ""
+          echo "════════════════════════════════════════"
+          echo "REMOVE SAMPLE FILES"
+          echo "════════════════════════════════════════"
+
+          # Remove sample HTML files (but keep index.html and anything under apps/)
+          find . -maxdepth 3 -type f \
+            \( -iname "*sample*.html" -o -iname "*demo*.html" -o -iname "*placeholder*.html" -o -iname "*welcome*.html" \) \
+            -not -path "./apps/*" \
+            -not -name "index.html" \
+            -delete 2>/dev/null || true
+
+          # Remove sample subdirs
+          find . -maxdepth 2 -type d \
+            \( -iname "sample*" -o -iname "demo*" -o -iname "placeholder*" -o -iname "welcome*" \) \
+            -not -path "./apps/*" \
+            -exec rm -rf {} + 2>/dev/null || true
+
+          echo "✅ Sample files removed"
+
+          echo ""
+          echo "════════════════════════════════════════"
+          echo "INJECT RUNTIME PATCH INTO INDEX.HTML"
+          echo "════════════════════════════════════════"
+
+          node - <<'EOF'
+          const fs = require('fs');
+
+          const manifest = JSON.parse(fs.readFileSync('apps/manifest.json', 'utf8'));
+
+          if (manifest.apps.length === 0) {
+            console.error('❌ manifest has 0 apps');
+            process.exit(1);
+          }
+
+          const versionMap = {};
+          for (const app of manifest.apps) {
+            versionMap[app.id] = app.version;
+          }
+          const defaultApp = manifest.apps[0];
+          const defaultUrl = `/apps/${defaultApp.id}/${defaultApp.version}/web/index.html`;
+
+          const patchScript = `
+<script>
+(function() {
+  'use strict';
+  window.__APP_VERSIONS__ = ${JSON.stringify(versionMap)};
+  window.__DEFAULT_APP_URL__ = ${JSON.stringify(defaultUrl)};
+  window.__OFFLINE_MODE__ = true;
+  console.log('[CraftOS Offline] Patch active. Apps:', Object.keys(window.__APP_VERSIONS__).length);
+
+  // ---- Patch fetch ----
+  const origFetch = window.fetch;
+  window.fetch = function(input, init) {
+    let url = typeof input === 'string' ? input : (input && input.url) || '';
+    let modified = false;
+
+    if (url.indexOf('1.0.0-offline') !== -1) {
+      const m = url.match(/\\/apps\\/([^\\/]+)\\/1\\.0\\.0-offline/);
+      if (m && window.__APP_VERSIONS__[m[1]]) {
+        url = url.replace('1.0.0-offline', window.__APP_VERSIONS__[m[1]]);
+        modified = true;
+        console.log('[Patch] version fix:', url);
+      }
+    }
+
+    if (url.match(/\\/assets\\/(sample|demo|placeholder)[^\\/]*\\.html/)) {
+      url = window.__DEFAULT_APP_URL__;
+      modified = true;
+      console.log('[Patch] sample fix:', url);
+    }
+
+    if (modified) {
+      if (typeof input === 'string') input = url;
+      else if (input && input.url) input = new Request(url, input);
+    }
+    return origFetch.call(this, input, init);
+  };
+
+  // ---- Patch iframe.src ----
+  try {
+    const desc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'src');
+    if (desc && desc.set) {
+      const origSet = desc.set;
+      Object.defineProperty(HTMLIFrameElement.prototype, 'src', {
+        set: function(v) {
+          if (v && v.indexOf('1.0.0-offline') !== -1) {
+            const m = v.match(/\\/apps\\/([^\\/]+)\\/1\\.0\\.0-offline/);
+            if (m && window.__APP_VERSIONS__[m[1]]) {
+              v = v.replace('1.0.0-offline', window.__APP_VERSIONS__[m[1]]);
+              console.log('[Patch] iframe version:', v);
+            }
+          }
+          if (v && v.match(/\\/assets\\/(sample|demo|placeholder)/)) {
+            v = window.__DEFAULT_APP_URL__;
+            console.log('[Patch] iframe sample:', v);
+          }
+          return origSet.call(this, v);
+        },
+        get: function() { return desc.get.call(this); }
+      });
+    }
+  } catch(e) { console.warn('[Patch] iframe patch failed', e); }
+
+  // ---- Patch window.open ----
+  const origOpen = window.open;
+  window.open = function(url, ...args) {
+    if (url && url.indexOf('1.0.0-offline') !== -1) {
+      const m = url.match(/\\/apps\\/([^\\/]+)\\/1\\.0\\.0-offline/);
+      if (m && window.__APP_VERSIONS__[m[1]]) {
+        url = url.replace('1.0.0-offline', window.__APP_VERSIONS__[m[1]]);
+      }
+    }
+    if (url && url.match(/\\/assets\\/(sample|demo|placeholder)/)) {
+      url = window.__DEFAULT_APP_URL__;
+    }
+    return origOpen.call(this, url, ...args);
+  };
+})();
+</script>
+`;
+
+          // Find main index.html
+          const candidates = ['index.html', 'src/index.html'];
+          let injected = false;
+
+          for (const c of candidates) {
+            if (!fs.existsSync(c)) continue;
+            let content = fs.readFileSync(c, 'utf8');
+            const headMatch = content.match(/<head[^>]*>/i);
+            if (!headMatch) {
+              console.log('  no <head> in', c);
+              continue;
+            }
+            content = content.replace(headMatch[0], headMatch[0] + '\n' + patchScript);
+            fs.writeFileSync(c, content);
+            console.log('✅ Patch injected into:', c);
+            injected = true;
+            break;
+          }
+
+          if (!injected) {
+            console.error('❌ Could not find index.html to inject patch');
+            process.exit(1);
+          }
+          EOF
+
+          echo ""
+          echo "════════════════════════════════════════"
+          echo "VERIFY"
+          echo "════════════════════════════════════════"
+
+          app_count=$(find apps -name "index.html" -type f | wc -l | tr -d ' ')
+          echo "Apps with index.html: $app_count"
+
+          if [ "$app_count" -lt "${MIN_REQUIRED_APPS}" ]; then
+            echo "❌ Too few apps: $app_count"
+            exit 1
+          fi
+
+          if grep -q "__APP_VERSIONS__" index.html; then
+            echo "✅ Runtime patch is in index.html"
+          else
+            echo "❌ Runtime patch missing!"
+            exit 1
+          fi
+
+          echo ""
+          echo "▸ Remaining sample files (should be empty):"
+          find . -type f \( -iname "*sample*.html" -o -iname "*demo*.html" \) -not -path "./apps/*" 2>/dev/null || true
+
+          echo ""
+          echo "▸ Final dist structure:"
+          ls -la ./
+          echo ""
+          echo "▸ apps/:"
+          ls apps/
+
+          echo ""
+          echo "✅ Sample cleanup + runtime patch complete"
+
+      # ============================================================
+      # CAPACITOR iOS BUILD
+      # ============================================================
+      - name: Install Capacitor
+        working-directory: craft-os
+        run: |
+          set -e
+          npm install \
+            "@capacitor/core@${CAPACITOR_MAJOR}" \
+            "@capacitor/cli@${CAPACITOR_MAJOR}" \
+            "@capacitor/ios@${CAPACITOR_MAJOR}"
+          npx cap --version
+
+      - name: Create Capacitor config
+        working-directory: craft-os
+        run: |
+          set -e
+          cat > capacitor.config.ts <<'EOF'
+          import { CapacitorConfig } from '@capacitor/cli';
+          const config: CapacitorConfig = {
+            appId: 'com.misakago.craftos',
+            appName: 'CraftOS',
+            webDir: 'packages/web/dist',
+            server: {
+              iosScheme: 'capacitor',
+              allowNavigation: ['*'],
+            },
+            ios: {
+              minVersion: '16.0',
+              contentInset: 'always',
+            },
+          };
+          export default config;
+          EOF
+
+      - name: Add iOS platform (CocoaPods mode)
+        working-directory: craft-os
+        run: |
+          set -e
+          npx cap add ios --packagemanager CocoaPods
+          ls -la ios/App/ || true
+
+      - name: Fix Podfile and Xcode project deployment target
+        working-directory: craft-os
+        run: |
+          set -e
+          PODFILE="ios/App/Podfile"
+          if [ ! -f "$PODFILE" ]; then
+            echo "❌ Podfile not found!"
+            exit 1
+          fi
+          sed -i '' '/^platform :ios/d' "$PODFILE"
+          printf "platform :ios, '%s'\n" "${IOS_DEPLOYMENT_TARGET}" \
+            | cat - "$PODFILE" > "$PODFILE.tmp" && mv "$PODFILE.tmp" "$PODFILE"
+
+          PBXPROJ="ios/App/App.xcodeproj/project.pbxproj"
+          if [ -f "$PBXPROJ" ]; then
+            sed -i '' -E \
+              "s/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+;/IPHONEOS_DEPLOYMENT_TARGET = ${IOS_DEPLOYMENT_TARGET};/g" \
+              "$PBXPROJ"
+          fi
+          cat "$PODFILE"
+
+      - name: Install Pods
+        working-directory: craft-os/ios/App
+        run: |
+          set -e
+          rm -rf Pods Podfile.lock build
+          pod install --repo-update
+
+      - name: Sync Capacitor iOS
+        working-directory: craft-os
+        run: |
+          set -e
+          npx cap sync ios
+
+      - name: Verify patch reached iOS public folder
+        working-directory: craft-os
+        run: |
+          set -e
+          PUBLIC="ios/App/App/public"
+          if [ ! -f "$PUBLIC/index.html" ]; then
+            echo "❌ iOS public/index.html missing"
+            exit 1
+          fi
+          if grep -q "__APP_VERSIONS__" "$PUBLIC/index.html"; then
+            echo "✅ Patch present in iOS public/index.html"
+          else
+            echo "❌ Patch missing after sync — cap sync may have overwritten!"
+            echo "   Re-injecting..."
+            node - <<'EOF'
+          const fs = require('fs');
+          const manifest = JSON.parse(fs.readFileSync('packages/web/dist/apps/manifest.json', 'utf8'));
+          const versionMap = {};
+          for (const a of manifest.apps) versionMap[a.id] = a.version;
+          const defaultUrl = manifest.apps[0]
+            ? `/apps/${manifest.apps[0].id}/${manifest.apps[0].version}/web/index.html`
+            : '/';
+          const script = `<script>window.__APP_VERSIONS__=${JSON.stringify(versionMap)};window.__DEFAULT_APP_URL__="${defaultUrl}";window.__OFFLINE_MODE__=true;(function(){const of=window.fetch;window.fetch=function(i,init){let u=typeof i==='string'?i:(i&&i.url)||'';if(u.indexOf('1.0.0-offline')!==-1){const m=u.match(/\\/apps\\/([^\\/]+)\\/1\\.0\\.0-offline/);if(m&&window.__APP_VERSIONS__[m[1]]){u=u.replace('1.0.0-offline',window.__APP_VERSIONS__[m[1]]);if(typeof i==='string')i=u;else if(i&&i.url)i=new Request(u,i);}}if(u.match(/\\/assets\\/(sample|demo|placeholder)/)){u=window.__DEFAULT_APP_URL__;if(typeof i==='string')i=u;else if(i&&i.url)i=new Request(u,i);}return of.call(this,i,init);};})();</script>`;
+          let c = fs.readFileSync('ios/App/App/public/index.html','utf8');
+          if (c.includes('<head>')) {
+            c = c.replace('<head>', '<head>\n' + script);
+            fs.writeFileSync('ios/App/App/public/index.html', c);
+            console.log('✅ Re-injected into iOS public/index.html');
+          }
+          EOF
+          fi
+
+      - name: Install xcpretty
+        run: gem install xcpretty --no-document
+
+      - name: Build unsigned iOS app
+        working-directory: craft-os/ios/App
+        run: |
+          set -e
+          set -o pipefail
+          xcodebuild build \
+            -workspace App.xcworkspace \
+            -scheme App \
             -configuration Release \
             -sdk iphoneos \
-            -derivedDataPath build \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY=""
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            | xcpretty
 
-      - name: Package into Unsigned IPA
+      - name: Package unsigned IPA
         run: |
-          mkdir -p Payload
-          cp -r build/Build/Products/Release-iphoneos/TurboBrowser.app Payload/
-          zip -r TurboBrowser-Unsigned.ipa Payload
+          set -e
+          products_dir="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos"
+          app_path="$(find "$products_dir" -maxdepth 1 -name '*.app' -type d | head -n 1)"
+          if [ -z "$app_path" ]; then
+            echo "❌ No .app bundle"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/unsigned-ipa/Payload"
+          cp -R "$app_path" "$RUNNER_TEMP/unsigned-ipa/Payload/"
+          cd "$RUNNER_TEMP/unsigned-ipa"
+          zip -qry "$RUNNER_TEMP/CraftOS-offline.ipa" Payload
+          ls -lh "$RUNNER_TEMP/CraftOS-offline.ipa"
 
-      - name: Upload Unsigned IPA Artifact
+      - name: Upload offline IPA
         uses: actions/upload-artifact@v4
         with:
-          name: TurboBrowser-Unsigned-IPA
-          path: TurboBrowser-Unsigned.ipa
+          name: craftos-ios-offline-ipa
+          path: ${{ runner.temp }}/CraftOS-offline.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: offline-apps-manifest
+          path: craft-os/packages/web/dist/apps/manifest.json
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Show output info
+        run: |
+          echo "✅ Offline IPA built with runtime patch applied"
+          echo "Download: Actions → This run → Artifacts"
