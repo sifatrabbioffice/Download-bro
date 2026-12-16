@@ -1,0 +1,507 @@
+name: Build Unsigned TurboBrowser IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Project Files and Source Code
+        run: |
+          mkdir -p Sources
+
+          cat << 'EOF' > project.yml
+          name: TurboBrowser
+          options:
+            bundleIdPrefix: com.turbobrowser
+          settings:
+            IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+          targets:
+            TurboBrowser:
+              type: application
+              platform: iOS
+              sources:
+                - Sources
+              settings:
+                INFOPLIST_VALUES:
+                  CFBundleDisplayName: "TurboBrowser"
+                  UIFileSharingEnabled: true
+                  LSSupportsOpeningDocumentsInPlace: true
+                  NSAppTransportSecurity:
+                    NSAllowsArbitraryLoads: true
+                  UIBackgroundModes:
+                    - fetch
+                    - processing
+                  UILaunchScreen: {}
+          EOF
+
+          cat << 'EOF' > Sources/TurboBrowserApp.swift
+          import SwiftUI
+
+          @main
+          struct TurboBrowserApp: App {
+              var body: some Scene {
+                  WindowGroup {
+                      ContentView()
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > Sources/ContentView.swift
+          import SwiftUI
+          import WebKit
+
+          // MARK: - Download Item Model
+          class DownloadTaskItem: ObservableObject, Identifiable {
+              let id = UUID()
+              let url: URL
+              let fileName: String
+              @Published var progress: Double = 0.0
+              @Published var downloadedBytes: Int64 = 0
+              @Published var totalBytes: Int64 = 0
+              @Published var status: String = "Starting..."
+              @Published var isCompleted: Bool = false
+              @Published var speedText: String = "0 KB/s"
+              
+              init(url: URL, fileName: String) {
+                  self.url = url
+                  self.fileName = fileName
+              }
+          }
+
+          // MARK: - Multi-Segment Parallel Downloader (IDM Style)
+          class MultiSegmentDownloader: ObservableObject {
+              static let shared = MultiSegmentDownloader()
+              @Published var tasks: [DownloadTaskItem] = []
+              
+              private let segmentCount = 8 // IDM-এর মতো ৮টি প্যারালাল কানেকশন
+              
+              func startDownload(url: URL, suggestedName: String? = nil) {
+                  let name = suggestedName ?? (url.lastPathComponent.isEmpty ? "downloaded_file.bin" : url.lastPathComponent)
+                  let item = DownloadTaskItem(url: url, fileName: name)
+                  DispatchQueue.main.async {
+                      self.tasks.insert(item, at: 0)
+                  }
+                  
+                  Task {
+                      await executeParallelDownload(item: item)
+                  }
+              }
+              
+              private func executeParallelDownload(item: DownloadTaskItem) async {
+                  var headRequest = URLRequest(url: item.url)
+                  headRequest.httpMethod = "HEAD"
+                  
+                  do {
+                      let (_, response) = try await URLSession.shared.data(for: headRequest)
+                      guard let httpResponse = response as? HTTPURLResponse else { return }
+                      
+                      let totalLength = httpResponse.expectedContentLength
+                      let acceptRanges = (httpResponse.value(forHTTPHeaderField: "Accept-Ranges") ?? "").lowercased() == "bytes"
+                      
+                      DispatchQueue.main.async {
+                          item.totalBytes = totalLength
+                      }
+                      
+                      let documentsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                      let destinationURL = getUniqueFileURL(directory: documentsDir, fileName: item.fileName)
+                      
+                      if acceptRanges && totalLength > 1_048_576 {
+                          DispatchQueue.main.async { item.status = "Downloading (8 Connections)..." }
+                          try await downloadInChunks(item: item, totalLength: totalLength, destinationURL: destinationURL)
+                      } else {
+                          DispatchQueue.main.async { item.status = "Downloading (Single Stream)..." }
+                          try await downloadSingleStream(item: item, destinationURL: destinationURL)
+                      }
+                      
+                      DispatchQueue.main.async {
+                          item.progress = 1.0
+                          item.isCompleted = true
+                          item.status = "Completed (Saved in Files)"
+                          item.speedText = "Done"
+                      }
+                  } catch {
+                      DispatchQueue.main.async {
+                          item.status = "Failed: \(error.localizedDescription)"
+                      }
+                  }
+              }
+              
+              private func downloadInChunks(item: DownloadTaskItem, totalLength: Int64, destinationURL: URL) async throws {
+                  let chunkSize = totalLength / Int64(segmentCount)
+                  let tempDir = FileManager.default.temporaryDirectory
+                  var partURLs: [URL] = []
+                  
+                  let progressLock = NSLock()
+                  var totalDownloaded: Int64 = 0
+                  let startTime = Date()
+                  
+                  try await withThrowingTaskGroup(of: (Int, URL).self) { group in
+                      for i in 0..<segmentCount {
+                          let startByte = Int64(i) * chunkSize
+                          let endByte = (i == segmentCount - 1) ? (totalLength - 1) : (startByte + chunkSize - 1)
+                          let partURL = tempDir.appendingPathComponent("\(item.id.uuidString)_part\(i)")
+                          partURLs.append(partURL)
+                          
+                          group.addTask {
+                              var req = URLRequest(url: item.url)
+                              req.setValue("bytes=\(startByte)-\(endByte)", forHTTPHeaderField: "Range")
+                              
+                              let (asyncBytes, _) = try await URLSession.shared.bytes(for: req)
+                              FileManager.default.createFile(atPath: partURL.path, contents: nil)
+                              let fileHandle = try FileHandle(forWritingTo: partURL)
+                              
+                              var buffer = Data()
+                              buffer.reserveCapacity(65536)
+                              
+                              for try await byte in asyncBytes {
+                                  buffer.append(byte)
+                                  if buffer.count >= 65536 {
+                                      fileHandle.write(buffer)
+                                      let count = Int64(buffer.count)
+                                      buffer.removeAll(keepingCapacity: true)
+                                      
+                                      progressLock.lock()
+                                      totalDownloaded += count
+                                      let currentTotal = totalDownloaded
+                                      progressLock.unlock()
+                                      
+                                      self.updateProgress(item: item, downloaded: currentTotal, total: totalLength, startTime: startTime)
+                                  }
+                              }
+                              if !buffer.isEmpty {
+                                  fileHandle.write(buffer)
+                                  let count = Int64(buffer.count)
+                                  progressLock.lock()
+                                  totalDownloaded += count
+                                  let currentTotal = totalDownloaded
+                                  progressLock.unlock()
+                                  self.updateProgress(item: item, downloaded: currentTotal, total: totalLength, startTime: startTime)
+                              }
+                              try fileHandle.close()
+                              return (i, partURL)
+                          }
+                      }
+                      
+                      var completedParts: [Int: URL] = [:]
+                      for try await (index, url) in group {
+                          completedParts[index] = url
+                      }
+                      
+                      DispatchQueue.main.async { item.status = "Merging parts..." }
+                      FileManager.default.createFile(atPath: destinationURL.path, contents: nil)
+                      let finalHandle = try FileHandle(forWritingTo: destinationURL)
+                      
+                      for i in 0..<segmentCount {
+                          if let pURL = completedParts[i], let data = try? Data(contentsOf: pURL) {
+                              finalHandle.write(data)
+                              try? FileManager.default.removeItem(at: pURL)
+                          }
+                      }
+                      try finalHandle.close()
+                  }
+              }
+              
+              private func downloadSingleStream(item: DownloadTaskItem, destinationURL: URL) async throws {
+                  let (tempURL, _) = try await URLSession.shared.download(from: item.url)
+                  try FileManager.default.moveItem(at: tempURL, to: destinationURL)
+              }
+              
+              private func updateProgress(item: DownloadTaskItem, downloaded: Int64, total: Int64, startTime: Date) {
+                  let elapsed = Date().timeIntervalSince(startTime)
+                  let speed = elapsed > 0 ? Double(downloaded) / elapsed : 0
+                  let formattedSpeed = ByteCountFormatter.string(fromByteCount: Int64(speed), countStyle: .file) + "/s"
+                  
+                  DispatchQueue.main.async {
+                      item.downloadedBytes = downloaded
+                      item.progress = Double(downloaded) / Double(total)
+                      item.speedText = formattedSpeed
+                  }
+              }
+              
+              private func getUniqueFileURL(directory: URL, fileName: String) -> URL {
+                  var fileURL = directory.appendingPathComponent(fileName)
+                  var counter = 1
+                  let nameWithoutExt = fileURL.deletingPathExtension().lastPathComponent
+                  let ext = fileURL.pathExtension
+                  
+                  while FileManager.default.fileExists(atPath: fileURL.path) {
+                      let newName = ext.isEmpty ? "\(nameWithoutExt)_\(counter)" : "\(nameWithoutExt)_\(counter).\(ext)"
+                      fileURL = directory.appendingPathComponent(newName)
+                      counter += 1
+                  }
+                  return fileURL
+              }
+          }
+
+          // MARK: - WKWebView Wrapper with Download Interception
+          struct WebViewContainer: UIViewRepresentable {
+              @Binding var urlString: String
+              @Binding var currentURL: String
+              @Binding var isLoading: Bool
+              @Binding var canGoBack: Bool
+              @Binding var canGoForward: Bool
+              let webView: WKWebView
+              
+              func makeUIView(context: Context) -> WKWebView {
+                  webView.navigationDelegate = context.coordinator
+                  webView.uiDelegate = context.coordinator
+                  webView.allowsBackForwardNavigationGestures = true
+                  if let url = URL(string: urlString) {
+                      webView.load(URLRequest(url: url))
+                  }
+                  return webView
+              }
+              
+              func updateUIView(_ uiView: WKWebView, context: Context) {}
+              
+              func makeCoordinator() -> Coordinator {
+                  Coordinator(self)
+              }
+              
+              class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+                  var parent: WebViewContainer
+                  
+                  init(_ parent: WebViewContainer) {
+                      self.parent = parent
+                  }
+                  
+                  func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+                      parent.isLoading = true
+                      if let url = webView.url?.absoluteString {
+                          parent.currentURL = url
+                          parent.urlString = url
+                      }
+                  }
+                  
+                  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+                      parent.isLoading = false
+                      parent.canGoBack = webView.canGoBack
+                      parent.canGoForward = webView.canGoForward
+                      if let url = webView.url?.absoluteString {
+                          parent.currentURL = url
+                          parent.urlString = url
+                      }
+                  }
+                  
+                  func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+                      if navigationAction.targetFrame == nil {
+                          webView.load(navigationAction.request)
+                      }
+                      return nil
+                  }
+                  
+                  func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+                      guard let response = navigationResponse.response as? HTTPURLResponse,
+                            let url = response.url else {
+                          decisionHandler(.allow)
+                          return
+                      }
+                      
+                      let mimeType = (response.mimeType ?? "").lowercased()
+                      let contentDisposition = (response.value(forHTTPHeaderField: "Content-Disposition") ?? "").lowercased()
+                      
+                      let isAttachment = contentDisposition.contains("attachment")
+                      let downloadableMimes = ["application/zip", "application/x-rar-compressed", "application/octet-stream",
+                                               "application/pdf", "video/mp4", "video/x-matroska", "application/x-7z-compressed",
+                                               "application/vnd.android.package-archive", "application/x-iso9660-image"]
+                      
+                      let isDownloadableFile = downloadableMimes.contains(where: { mimeType.contains($0) }) || !navigationResponse.canShowMIMEType
+                      
+                      if isAttachment || isDownloadableFile {
+                          let suggestedName = response.suggestedFilename
+                          MultiSegmentDownloader.shared.startDownload(url: url, suggestedName: suggestedName)
+                          decisionHandler(.cancel)
+                          return
+                      }
+                      
+                      decisionHandler(.allow)
+                  }
+              }
+          }
+
+          // MARK: - Main UI View
+          struct ContentView: View {
+              @State private var urlInput: String = "https://www.google.com"
+              @State private var currentURL: String = "https://www.google.com"
+              @State private var isLoading: Bool = false
+              @State private var canGoBack: Bool = false
+              @State private var canGoForward: Bool = false
+              @State private var showDownloads: Bool = false
+              @StateObject private var downloader = MultiSegmentDownloader.shared
+              
+              private let webView = WKWebView()
+              
+              var body: some View {
+                  VStack(spacing: 0) {
+                      HStack(spacing: 8) {
+                          Button(action: { webView.goBack() }) {
+                              Image(systemName: "chevron.left")
+                                  .foregroundColor(canGoBack ? .blue : .gray)
+                          }
+                          .disabled(!canGoBack)
+                          
+                          Button(action: { webView.goForward() }) {
+                              Image(systemName: "chevron.right")
+                                  .foregroundColor(canGoForward ? .blue : .gray)
+                          }
+                          .disabled(!canGoForward)
+                          
+                          TextField("Search or enter website URL", text: $urlInput, onCommit: loadURL)
+                              .textFieldStyle(RoundedBorderTextFieldStyle())
+                              .autocapitalization(.none)
+                              .disableAutocorrection(true)
+                              .keyboardType(.URL)
+                          
+                          Button(action: {
+                              if isLoading {
+                                  webView.stopLoading()
+                              } else {
+                                  webView.reload()
+                              }
+                          }) {
+                              Image(systemName: isLoading ? "xmark" : "arrow.clockwise")
+                          }
+                          
+                          Button(action: { showDownloads.toggle() }) {
+                              ZStack(alignment: .topTrailing) {
+                                  Image(systemName: "arrow.down.circle.fill")
+                                      .font(.title2)
+                                      .foregroundColor(.blue)
+                                  if !downloader.tasks.isEmpty {
+                                      Text("\(downloader.tasks.count)")
+                                          .font(.caption2)
+                                          .bold()
+                                          .foregroundColor(.white)
+                                          .padding(4)
+                                          .background(Color.red)
+                                          .clipShape(Circle())
+                                          .offset(x: 6, y: -6)
+                                  }
+                              }
+                          }
+                      }
+                      .padding(.horizontal, 10)
+                      .padding(.vertical, 8)
+                      .background(Color(.systemGray6))
+                      
+                      if isLoading {
+                          ProgressView()
+                              .progressViewStyle(LinearProgressViewStyle())
+                      }
+                      
+                      WebViewContainer(
+                          urlString: $urlInput,
+                          currentURL: $currentURL,
+                          isLoading: $isLoading,
+                          canGoBack: $canGoBack,
+                          canGoForward: $canGoForward,
+                          webView: webView
+                      )
+                  }
+                  .sheet(isPresented: $showDownloads) {
+                      DownloadListView(downloader: downloader)
+                  }
+              }
+              
+              private func loadURL() {
+                  var trimmed = urlInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                  if !trimmed.hasPrefix("http://") && !trimmed.hasPrefix("https://") {
+                      if trimmed.contains(".") && !trimmed.contains(" ") {
+                          trimmed = "https://" + trimmed
+                      } else {
+                          let query = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
+                          trimmed = "https://www.google.com/search?q=\(query)"
+                      }
+                  }
+                  if let url = URL(string: trimmed) {
+                      webView.load(URLRequest(url: url))
+                  }
+              }
+          }
+
+          // MARK: - Downloads Sheet View
+          struct DownloadListView: View {
+              @ObservedObject var downloader: MultiSegmentDownloader
+              @State private var directLink: String = ""
+              
+              var body: some View {
+                  NavigationView {
+                      VStack {
+                          HStack {
+                              TextField("Paste direct download link...", text: $directLink)
+                                  .textFieldStyle(RoundedBorderTextFieldStyle())
+                                  .autocapitalization(.none)
+                              Button("Download") {
+                                  if let url = URL(string: directLink.trimmingCharacters(in: .whitespaces)) {
+                                      downloader.startDownload(url: url)
+                                      directLink = ""
+                                  }
+                              }
+                              .buttonStyle(.borderedProminent)
+                          }
+                          .padding()
+                          
+                          List(downloader.tasks) { task in
+                              VStack(alignment: .leading, spacing: 6) {
+                                  Text(task.fileName)
+                                      .font(.headline)
+                                      .lineLimit(1)
+                                  
+                                  ProgressView(value: task.progress)
+                                      .tint(task.isCompleted ? .green : .blue)
+                                  
+                                  HStack {
+                                      Text(task.status)
+                                          .font(.caption)
+                                          .foregroundColor(.secondary)
+                                      Spacer()
+                                      Text(task.speedText)
+                                          .font(.caption)
+                                          .bold()
+                                          .foregroundColor(.blue)
+                                  }
+                              }
+                              .padding(.vertical, 4)
+                          }
+                      }
+                      .navigationTitle("Turbo Downloads")
+                  }
+              }
+          }
+          EOF
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Build Unsigned iOS App
+        run: |
+          xcodebuild \
+            -project TurboBrowser.xcodeproj \
+            -scheme TurboBrowser \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package into Unsigned IPA
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/TurboBrowser.app Payload/
+          zip -r TurboBrowser-Unsigned.ipa Payload
+
+      - name: Upload Unsigned IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TurboBrowser-Unsigned-IPA
+          path: TurboBrowser-Unsigned.ipa
